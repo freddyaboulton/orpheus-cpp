@@ -222,27 +222,40 @@ class OrpheusCpp:
 
     async def stream_tts(
         self, text: str, options: TTSOptions | None = None
-    ) -> AsyncGenerator[tuple[int, NDArray[np.float32]], None]:
-        queue = asyncio.Queue()
-        finished = asyncio.Event()
-
-        def strem_to_queue(text, options, queue, finished):
-            for chunk in self.stream_tts_sync(text, options):
-                queue.put_nowait(chunk)
-            finished.set()
-
-        thread = threading.Thread(
-            target=strem_to_queue, args=(text, options, queue, finished)
+    ) -> AsyncGenerator[tuple[int, NDArray[np.int16]], None]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[int, NDArray[np.int16]] | BaseException | None] = (
+            asyncio.Queue()
         )
-        thread.start()
-        while not finished.is_set():
+        stop_event = threading.Event()
+
+        def put_item(item: tuple[int, NDArray[np.int16]] | BaseException | None):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+
+        def stream_to_queue():
             try:
-                yield await asyncio.wait_for(queue.get(), 0.1)
-            except (asyncio.TimeoutError, TimeoutError):
-                pass
-        while not queue.empty():
-            chunk = queue.get_nowait()
-            yield chunk
+                for chunk in self.stream_tts_sync(text, options):
+                    if stop_event.is_set():
+                        break
+                    put_item(chunk)
+            except BaseException as exc:
+                put_item(exc)
+            finally:
+                put_item(None)
+
+        thread = threading.Thread(target=stream_to_queue, daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            stop_event.set()
 
     def _token_gen(
         self, text: str, options: TTSOptions | None = None
